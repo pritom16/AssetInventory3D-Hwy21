@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SH 21 Bastrop 3D corridor viewer</title>
+<meta name="claude:search" content="An interactive 3D point-cloud viewer of a 10-mile highway corridor, built from airborne lidar colored with aerial imagery. Rotate, zoom and fly along the road, switch colors between true color, height above ground, elevation and lidar class, and overlay inventory features such as bridges, culverts, barriers, towers and clear-zone trees. Similar to Potree or CloudCompare in the browser.">
+<style>
+/* VOICE: technical survey instrument, quiet and precise
+   IDEA: a lidar workstation: the cloud fills the screen, a slim instrument panel docks at the side
+   PICTURE: the corridor point cloud itself, edge to edge on near-black like the reference renders
+   COLOUR+TYPE: ink #14151c ground, panel #1d1f2a, accent signal amber #ffb547; IBM Plex Sans
+   LAYOUT: full-bleed canvas, panel left on wide screens, bottom sheet under 700px */
+:root{color-scheme:dark;--bg:#14151c;--panel:#1d1f2acc;--ink:#e9e9ee;--mute:#9a9cab;--line:#33364a;--acc:#ffb547}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.45 "Poppins",system-ui,sans-serif;overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600&display=swap" rel="stylesheet">
+</head>
+<body>
+<style>
+#view{position:fixed;inset:0}#view canvas{display:block;width:100%;height:100%}
+#panel{position:fixed;top:12px;left:12px;bottom:12px;width:300px;background:var(--panel);backdrop-filter:blur(8px);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-y:auto}
+h1{font-size:17px;line-height:1.2;margin:0 0 2px;font-weight:600}
+.sub{color:var(--mute);font-size:12.5px;margin:0 0 12px}
+h2{font-size:13px;font-weight:600;margin:14px 0 6px;color:var(--mute)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:6px;padding:6px 9px;min-height:34px;font:inherit;font-size:13px;cursor:pointer}
+.chip[aria-pressed=true]{background:var(--acc);color:#1a1307;border-color:var(--acc);font-weight:600}
+.chip:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+label.row{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:13.5px;cursor:pointer}
+label.row input{width:18px;height:18px;accent-color:var(--acc)}
+.sw{width:12px;height:12px;border-radius:3px;flex:none}
+input[type=range]{width:100%;accent-color:var(--acc)}
+#legend{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;font-size:12.5px;align-items:center}
+.ramp{height:10px;border-radius:5px;margin:4px 0 2px}
+#stats{font-size:12.5px;color:var(--mute)}#stats b{color:var(--ink);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:12.5px}td{padding:3px 0;border-bottom:1px solid var(--line)}td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+#load{position:fixed;left:50%;top:18px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font-size:13px}
+#help{position:fixed;right:14px;bottom:12px;color:var(--mute);font-size:12px;text-align:right}
+@media(max-width:700px){#panel{top:auto;left:8px;right:8px;bottom:8px;width:auto;max-height:44vh}#help{display:none}}
+</style>
+<div id="view"></div>
+<aside id="panel">
+  <h1>SH 21 · Bastrop, mile 36–46</h1>
+  <p class="sub" id="subt">TxGIO StratMap 2021 lidar (classified, 0.75 m sample). Mileage from I-35, San Marcos.</p>
+  <h2>Miles to show</h2>
+  <div class="chips" id="miles"></div>
+  <div class="chips" style="margin-top:6px"><button class="chip" id="allMiles">All 10 miles</button><button class="chip" id="noneMiles">Clear</button></div>
+  <h2>Color by</h2>
+  <div class="chips" id="modes"></div>
+  <div id="legend" style="margin-top:8px"></div>
+  <h2>Point size</h2>
+  <input type="range" id="size" min="0.3" max="2.5" step="0.1" value="0.9" aria-label="Point size">
+  <h2>Inventory overlays</h2>
+  <div id="layers"></div>
+  <h2>Loaded segments</h2>
+  <div id="stats">Loading…</div>
+</aside>
+<div id="load" role="status">Loading viewer…</div>
+<div id="help">Data: TxGIO / TNRIS StratMap lidar; inventory derived for research. Not an official TxDOT product.<br>Drag to rotate · right-drag to pan · scroll to zoom · F to fly to selected miles</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+const $=s=>document.querySelector(s), esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const loadEl=$('#load');
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+$('#view').appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x14151c);
+const camera=new THREE.PerspectiveCamera(55,1,0.5,20000);
+const controls=new THREE.OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.dampingFactor=0.12;controls.maxPolarAngle=Math.PI*0.495;
+function resize(){const w=innerWidth,h=innerHeight;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+const MODES=[['rgb','True color'],['hag','Height above ground'],['elev','Elevation'],['cls','Lidar class']];
+const CLS={1:[150,150,160,'Unclassified (poles, walls, vehicles)'],2:[150,120,85,'Ground'],3:[160,210,120,'Low vegetation'],4:[90,175,80,'Medium vegetation'],5:[35,120,55,'High vegetation'],6:[240,140,60,'Building'],9:[60,130,230,'Water'],14:[230,60,200,'Culvert'],17:[70,210,230,'Bridge deck'],20:[120,100,80,'Ignored ground']};
+const stops=(t,S)=>{t=Math.max(0,Math.min(1,t));const n=S.length-1,i=Math.min(n-1,Math.floor(t*n)),f=t*n-i;return S[i].map((v,k)=>v+(S[i+1][k]-v)*f)};
+const HAG=[[255,255,191],[254,224,139],[253,174,97],[244,109,67],[215,48,39],[165,0,38]];
+const GRN=[[0,104,55],[26,152,80],[102,189,99],[166,217,106]];
+const TURBO=[[48,18,59],[70,107,227],[41,187,236],[49,241,152],[164,252,60],[237,208,58],[251,128,34],[210,48,6],[122,4,3]];
+let mode='hag', man, inv, G0, zMin=1e9, zMax=-1e9;
+const clouds={}; const mat=new THREE.PointsMaterial({size:0.9,vertexColors:true,sizeAttenuation:true});
+function colorize(c){const n=c.n,a=c.col;
+  for(let i=0;i<n;i++){let r,g,b;const h=c.hag[i]*0.2,k=c.cls[i];
+    if(mode==='rgb'){r=c.rgb[3*i];g=c.rgb[3*i+1];b=c.rgb[3*i+2]}
+    else if(mode==='hag'){if(k===2||h<0.4){const t=(c.zabs[i]-zMin)/Math.max(zMax-zMin,1);[r,g,b]=stops(0.15+0.75*t,GRN)}else{[r,g,b]=stops(h/22,HAG)}}
+    else if(mode==='elev'){[r,g,b]=stops((c.zabs[i]-zMin)/Math.max(zMax-zMin,1),TURBO)}
+    else{const q=CLS[k]||[200,200,200];r=q[0];g=q[1];b=q[2]}
+    a[3*i]=r/255;a[3*i+1]=g/255;a[3*i+2]=b/255}
+  c.geo.attributes.color.needsUpdate=true}
+const ground=new Map(); const gkey=(x,y)=>Math.round(x/6)+','+Math.round(y/6);
+async function loadMile(m){
+  if(clouds[m]){clouds[m].obj.visible=true;return}
+  const e=man.miles.find(q=>q.mile===m); loadEl.textContent=`Loading mile ${m}…`; loadEl.hidden=false;
+  const buf=await (await fetch(e.file)).arrayBuffer(); const n=e.n;
+  const p=new Int16Array(buf,0,3*n), rgb=new Uint8Array(buf,6*n,3*n), cls=new Uint8Array(buf,9*n,n), hag=new Uint8Array(buf,10*n,n);
+  const pos=new Float32Array(3*n), zabs=new Float32Array(n), [ox,oy,oz]=e.origin;
+  for(let i=0;i<n;i++){const x=ox+p[3*i]/10,y=oy+p[3*i+1]/10,z=oz+p[3*i+2]/10;pos[3*i]=x;pos[3*i+1]=z;pos[3*i+2]=-y;zabs[i]=z;
+    if(cls[i]===2){const k=gkey(x,y),g=ground.get(k);if(g===undefined||z<g)ground.set(k,z)}
+    if(z<zMin)zMin=z;if(z>zMax)zMax=z}
+  const geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  const col=new Float32Array(3*n);geo.setAttribute('color',new THREE.BufferAttribute(col,3));
+  const obj=new THREE.Points(geo,mat);scene.add(obj);
+  clouds[m]={n,rgb,cls,hag,zabs,col,geo,obj,center:new THREE.Vector3(ox+800,oz,-(oy+800))};
+  geo.computeBoundingSphere(); clouds[m].center=geo.boundingSphere.center.clone(); clouds[m].radius=geo.boundingSphere.radius;
+  Object.values(clouds).forEach(colorize); loadEl.hidden=true; buildOverlays(); stats();
+}
+function selected(){return Object.keys(clouds).map(Number).filter(m=>clouds[m].obj.visible)}
+function frame(){const s=selected();if(!s.length)return;const box=new THREE.Box3();s.forEach(m=>box.expandByObject(clouds[m].obj));
+  const c=box.getCenter(new THREE.Vector3()),sz=box.getSize(new THREE.Vector3()),r=Math.max(sz.x,sz.z)*0.55+80;
+  controls.target.copy(c);camera.position.set(c.x-r*0.55,c.y+r*0.45,c.z+r*0.75);controls.update()}
+// ---------- overlays ----------
+const LAYERS=[['bridge','Bridges',0x46d2e6,true],['culvert','Culverts',0xe63cc8,true],['barrier','Guardrail / barriers',0xffe14d,true],['tower','Towers',0xff4040,true],['cz_tree','Trees in 30 ft clear zone',0xff7a1a,false],['canopy_over_road','Canopy over travel way',0x7dff7d,false]];
+const ov={}; LAYERS.forEach(([k])=>{ov[k]=new THREE.Group();scene.add(ov[k])});
+const gz=(x,y)=>{for(let r=0;r<4;r++)for(let dx=-r;dx<=r;dx++)for(let dy=-r;dy<=r;dy++){const g=ground.get((Math.round(x/6)+dx)+','+(Math.round(y/6)+dy));if(g!==undefined)return g}return null};
+function buildOverlays(){LAYERS.forEach(([k,,c])=>{const G=ov[k];while(G.children.length)G.remove(G.children[0]);
+  const pts=inv.points.filter(p=>p.kind===k), lines=inv.lines.filter(l=>l.kind===k);
+  if(pts.length){const P=[];pts.forEach(p=>{const z=gz(p.x,p.y);if(z===null)return;
+      if(k==='tower'){G.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(p.x,z,-p.y),new THREE.Vector3(p.x,z+(p.height_m||30),-p.y)]),new THREE.LineBasicMaterial({color:c})))}
+      else P.push(p.x,z+(k==='cz_tree'?(p.height_m||5)+1:2.5),-p.y)});
+    if(P.length){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(P,3));G.add(new THREE.Points(g,new THREE.PointsMaterial({color:c,size:k==='culvert'?7:4,sizeAttenuation:true,depthTest:false})))}}
+  lines.forEach(l=>{const V=[];l.pts.forEach(([x,y])=>{const z=gz(x,y);if(z!==null)V.push(new THREE.Vector3(x,z+(k==='bridge'?9:k==='barrier'?2:6),-y))});
+    if(V.length>1)G.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(V),new THREE.LineBasicMaterial({color:c,depthTest:false})))})})}
+$('#layers').innerHTML=LAYERS.map(([k,n,c,on])=>`<label class="row"><input type="checkbox" data-k="${k}" ${on?'checked':''}><span class="sw" style="background:#${c.toString(16).padStart(6,'0')}"></span>${n}</label>`).join('');
+$('#layers').addEventListener('change',e=>{const k=e.target.dataset.k;if(k)ov[k].visible=e.target.checked});
+LAYERS.forEach(([k,,,on])=>ov[k].visible=on);
+// ---------- UI ----------
+function legend(){const L=$('#legend');
+  if(mode==='hag')L.innerHTML=`<span style="grid-column:1/-1">Objects: 0 m <span class="ramp" style="display:block;background:linear-gradient(90deg,#ffffbf,#fdae61,#d73027,#a50026)"></span> 22 m+ above ground; ground in greens</span>`;
+  else if(mode==='elev')L.innerHTML=`<span style="grid-column:1/-1">Low <span class="ramp" style="display:block;background:linear-gradient(90deg,#30123b,#4669e3,#29bbec,#31f198,#a4fc3c,#edd03a,#fb8022,#d23006,#7a0403)"></span> High (${zMin<1e8?Math.round(zMin)+'–'+Math.round(zMax)+' m':''})</span>`;
+  else if(mode==='cls')L.innerHTML=Object.entries(CLS).map(([k,[r,g,b,n]])=>`<span class="sw" style="background:rgb(${r},${g},${b})"></span><span>${k} · ${esc(n)}</span>`).join('');
+  else L.innerHTML=`<span style="grid-column:1/-1;color:var(--mute)">Colors sampled from the Vexcel 6 cm ortho (Jan–Feb 2026).</span>`}
+const modeList=()=>MODES.filter(([k])=>k!=='rgb'||(man&&man.truecolor!==false));
+function drawModes(){$('#modes').innerHTML=modeList().map(([k,n])=>`<button class="chip" data-m="${k}" aria-pressed="${k===mode}">${n}</button>`).join('')}
+drawModes();
+$('#modes').addEventListener('click',e=>{const m=e.target.dataset.m;if(!m)return;mode=m;document.querySelectorAll('#modes .chip').forEach(b=>b.setAttribute('aria-pressed',b.dataset.m===m));Object.values(clouds).forEach(colorize);legend()});
+$('#size').addEventListener('input',e=>{mat.size=+e.target.value});
+function stats(){const s=selected().sort((a,b)=>a-b);if(!s.length){$('#stats').textContent='No miles shown.';return}
+  const rows=s.map(m=>{const g=inv.segments.filter(q=>q.mile>=m&&q.mile<m+1);const med=a=>{a=a.filter(v=>v!=null).sort((x,y)=>x-y);return a.length?a[Math.floor(a.length/2)]:null};
+    const names=[...new Set(g.map(q=>q.name).filter(Boolean))].slice(0,2).join(', ');
+    return `<tr><td><b>${m}–${m+1}</b> ${esc(names)}</td><td>${med(g.map(q=>q.lanes))??'–'} lanes · ${Math.round(med(g.map(q=>q.paved_ft))||0)} ft</td></tr>`}).join('');
+  const n=s.reduce((t,m)=>t+clouds[m].n,0);
+  $('#stats').innerHTML=`<p style="margin:0 0 6px"><b>${n.toLocaleString()}</b> points shown</p><table>${rows}</table><p style="margin:6px 0 0">Lanes per roadbed and median paved width from the 2026 imagery.</p>`}
+async function setMiles(list){Object.entries(clouds).forEach(([m,c])=>c.obj.visible=list.includes(+m));for(const m of list)await loadMile(m);
+  document.querySelectorAll('#miles .chip').forEach(b=>b.setAttribute('aria-pressed',list.includes(+b.dataset.mile)));stats();frame()}
+addEventListener('keydown',e=>{if(e.key==='f'||e.key==='F')frame()});
+(async()=>{
+  try{man=await (await fetch('data/manifest.json')).json();inv=await (await fetch('data/inventory.json')).json()}catch(err){loadEl.textContent='Could not load data files.';return}
+  drawModes(); if(man.truecolor!==false) $('#subt').textContent='TxGIO StratMap 2021 lidar (classified, 0.75 m sample), colored with Vexcel 2026 imagery. Mileage from I-35, San Marcos.';
+  $('#miles').innerHTML=man.miles.map(e=>`<button class="chip" data-mile="${e.mile}" aria-pressed="false">${e.mile}</button>`).join('');
+  $('#miles').addEventListener('click',async e=>{const m=+e.target.dataset.mile;if(!m)return;const s=selected();await setMiles(s.includes(m)?s.filter(q=>q!==m):[...s,m])});
+  $('#allMiles').addEventListener('click',()=>setMiles(man.miles.map(e=>e.mile)));
+  $('#noneMiles').addEventListener('click',()=>setMiles([]));
+  legend();await setMiles([40]);
+})();
+(function loop(){requestAnimationFrame(loop);controls.update();renderer.render(scene,camera)})();
+}
+</script>
+</body>
+</html>

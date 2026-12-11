@@ -1,0 +1,6 @@
+# raw Vexcel imagery: licensed, not needed by the website
+cir_15cm/
+*.tif
+*.laz
+Thumbs.db
+desktop.ini
